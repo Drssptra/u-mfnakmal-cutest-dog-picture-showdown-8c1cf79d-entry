@@ -1,124 +1,161 @@
-// Cutest Dog Picture Showdown — program/v1 entry.
+// Cutest Dog Picture Showdown — entry runner.
 //
-// The picture: a tiny golden retriever puppy with big warm brown eyes and
-// floppy ears, peeking out of a woven basket with its oversized paws draped
-// over the rim, a few fallen autumn leaves beside it, glowing in warm
-// afternoon window light. The puppy fills the frame, the basket gives it a
-// small story (a puppy wedged into a basket), and the soft light keeps the
-// mood warm and endearing — exactly what the judge rewards: a genuinely
-// cute dog at the centre, charm in its expression, one clear subject, and
-// light and colour that suit the idea.
+// The entry is a single fixed picture (entry.png, committed at the repo
+// root). This program does one deterministic job: copy that picture to the
+// grader's output directory, but only after proving the picture is a
+// well-formed PNG or JPEG inside the competition's limits, and then prove
+// the copy is byte-for-byte identical to the source.
 //
-// The program copies the fixed AI-generated picture (entry.png, committed
-// at the repository root) to /output/entry.png and verifies it against the
-// gate: a whole PNG or JPEG, at most 1 MiB (1,048,576 bytes) and at most
-// 1024 by 1024 pixels. A fixed file copy is byte-identical on every run,
-// and the copy is confirmed by comparing SHA-256 hashes of source and
-// destination, so a truncated or corrupted write can never slip through.
+// No network, no clock, no files outside this repository. The same input
+// always produces the same output bytes, so two runs agree exactly.
 
-import { copyFileSync, mkdirSync, readFileSync, chmodSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join, dirname } from "node:path";
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_BYTES = 1048576;
-const MAX_DIMENSION = 1024;
-const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const JPEG_SIGNATURE = Buffer.from([0xff, 0xd8, 0xff]);
+// Competition limits for the picture.
+const MAX_BYTES = 1_048_576;
+const MAX_SIDE = 1024;
 
-function fail(message: string): never {
-  process.stderr.write(`error: ${message}\n`);
+// Where the picture lives in the repo, and where the copy must land.
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SOURCE_NAME = "entry.png";
+const OUTPUT_NAME = "entry.png";
+
+function abort(message) {
+  console.error(`entry: ${message}`);
   process.exit(1);
 }
 
-function sha256(buf: Buffer): string {
-  return createHash("sha256").update(buf).digest("hex");
-}
-
-function pngDimensions(buf: Buffer): [number, number] {
-  // IHDR chunk: width and height are big-endian uint32 at offsets 16 and 20.
-  // The first chunk must be IHDR (bytes 12-15 spell "IHDR"), otherwise the
-  // file is not a well-formed PNG even if it carries the right signature.
-  if (buf.length < 29) fail("entry.png is too short to be a valid PNG");
-  if (buf.subarray(12, 16).toString("ascii") !== "IHDR") {
-    fail("entry.png has no IHDR chunk");
+// Read the source picture and confirm it is really there.
+function loadSource() {
+  const sourcePath = join(HERE, SOURCE_NAME);
+  let info;
+  try {
+    info = statSync(sourcePath);
+  } catch {
+    abort(`cannot find ${SOURCE_NAME} next to main.ts`);
   }
-  return [buf.readUInt32BE(16), buf.readUInt32BE(20)];
+  if (!info.isFile()) abort(`${SOURCE_NAME} is not a regular file`);
+  if (info.size === 0) abort(`${SOURCE_NAME} is empty`);
+  if (info.size > MAX_BYTES) {
+    abort(
+      `${SOURCE_NAME} is ${info.size} bytes, over the ${MAX_BYTES} byte limit`,
+    );
+  }
+  return readFileSync(sourcePath);
 }
 
-function jpegDimensions(buf: Buffer): [number, number] {
-  // Walk JPEG segments until a Start Of Frame marker (0xC0-0xCF except
-  // 0xC4, 0xC8, 0xCC) gives height then width as big-endian uint16.
-  // The walk is bounded by the buffer length, so a malformed file with a
-  // zero-length segment can never loop forever.
-  let offset = 2;
-  while (offset + 9 <= buf.length) {
-    if (buf[offset] !== 0xff) fail("entry.png is not a valid JPEG");
-    const marker = buf[offset + 1];
-    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-      return [buf.readUInt16BE(offset + 7), buf.readUInt16BE(offset + 5)];
+// Identify the picture kind from its magic bytes. PNG starts with its
+// 8-byte signature; JPEG starts with SOI (FF D8) and ends with EOI (FF D9).
+function sniffKind(bytes) {
+  const pngMagic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (pngMagic.every((byte, i) => bytes[i] === byte)) return "png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return "jpeg";
+  return null;
+}
+
+// Width/height live in the PNG IHDR chunk: bytes 16..19 and 20..23.
+function pngSize(bytes) {
+  if (bytes.length < 24) abort("PNG file is too short to hold an IHDR chunk");
+  return {
+    width: bytes.readUInt32BE(16),
+    height: bytes.readUInt32BE(20),
+  };
+}
+
+// Walk the JPEG marker stream until a Start Of Frame marker gives the
+// dimensions (height at offset +1, width at offset +3, big-endian).
+function jpegSize(bytes) {
+  let cursor = 2; // past the SOI marker
+  while (cursor + 1 < bytes.length) {
+    if (bytes[cursor] !== 0xff) abort("JPEG marker stream is malformed");
+    const marker = bytes[cursor + 1];
+    // Standalone markers carry no length field; skip past them.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+      cursor += 2;
+      continue;
     }
-    const length = buf.readUInt16BE(offset + 2);
-    if (length < 2) fail("entry.png has a corrupt JPEG segment");
-    offset += 2 + length;
+    if (cursor + 4 > bytes.length) abort("JPEG segment header is truncated");
+    const segmentLength = bytes.readUInt16BE(cursor + 2);
+    if (segmentLength < 2) abort("JPEG segment length is invalid");
+    // SOF0, SOF1, SOF2 (and the other non-differential SOF markers).
+    const isFrame =
+      (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc);
+    if (isFrame) {
+      if (cursor + 9 > bytes.length) abort("JPEG frame header is truncated");
+      return {
+        height: bytes.readUInt16BE(cursor + 5),
+        width: bytes.readUInt16BE(cursor + 7),
+      };
+    }
+    cursor += 2 + segmentLength;
   }
-  fail("entry.png has no JPEG frame header");
+  abort("no Start Of Frame marker found in the JPEG");
 }
 
-const here = dirname(fileURLToPath(import.meta.url));
-const source = join(here, "entry.png");
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const target = join(outputDir, "entry.png");
-
-let data: Buffer;
-try {
-  data = readFileSync(source);
-} catch {
-  fail(`cannot read ${source}`);
+// A JPEG must end with the EOI marker (FF D9); a truncated download
+// would otherwise slip through the SOF scan above.
+function checkJpegTrailer(bytes) {
+  const tail = bytes.subarray(bytes.length - 2);
+  if (tail[0] !== 0xff || tail[1] !== 0xd9) {
+    abort("JPEG is missing its end-of-image marker (truncated file?)");
+  }
 }
 
-if (data.length > MAX_BYTES) {
-  fail(`entry.png is ${data.length} bytes, over the 1 MiB limit`);
+function checkDimensions(kind, bytes) {
+  const { width, height } = kind === "png" ? pngSize(bytes) : jpegSize(bytes);
+  if (width === 0 || height === 0) abort("picture has a zero dimension");
+  if (width > MAX_SIDE || height > MAX_SIDE) {
+    abort(
+      `picture is ${width}x${height}, over the ${MAX_SIDE}x${MAX_SIDE} limit`,
+    );
+  }
+  return { width, height };
 }
 
-let width: number;
-let height: number;
-let format: string;
-if (data.subarray(0, 8).equals(PNG_SIGNATURE)) {
-  [width, height] = pngDimensions(data);
-  format = "PNG";
-} else if (data.subarray(0, 3).equals(JPEG_SIGNATURE)) {
-  [width, height] = jpegDimensions(data);
-  format = "JPEG";
-} else {
-  fail("entry.png is neither a PNG nor a JPEG");
+function sha256(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
-if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
-  fail(`entry.png is ${width}x${height}, over the 1024x1024 limit`);
+function main() {
+  const picture = loadSource();
+  const kind = sniffKind(picture);
+  if (kind === null) {
+    abort("entry.png is neither a PNG nor a JPEG (bad signature)");
+  }
+  const { width, height } = checkDimensions(kind, picture);
+  if (kind === "jpeg") checkJpegTrailer(picture);
+
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+  mkdirSync(outDir, { recursive: true });
+  const target = join(resolve(outDir), OUTPUT_NAME);
+
+  copyFileSync(join(HERE, SOURCE_NAME), target);
+  chmodSync(target, 0o644);
+
+  // Prove the copy: re-read it and compare the digest with the source.
+  const copied = readFileSync(target);
+  const sourceHash = sha256(picture);
+  const copiedHash = sha256(copied);
+  if (sourceHash !== copiedHash) {
+    abort(`copy hash mismatch: ${copiedHash} != ${sourceHash}`);
+  }
+  if (copied.length !== picture.length) {
+    abort(`copy size mismatch: ${copied.length} != ${picture.length}`);
+  }
+
+  console.log(
+    `entry: wrote ${target} (${kind}, ${width}x${height}, ` +
+      `${picture.length} bytes, sha256 ${sourceHash})`,
+  );
 }
 
-const sourceHash = sha256(data);
-
-mkdirSync(outputDir, { recursive: true, mode: 0o755 });
-copyFileSync(source, target);
-chmodSync(target, 0o644);
-
-// Verify the copy byte-for-byte: the destination must hash-match the
-// source, so a short or corrupted write fails the run instead of
-// submitting a damaged picture. The mode is checked too, so the output
-// is always a plain 0644 file the grader can read.
-const copied = readFileSync(target);
-if (sha256(copied) !== sourceHash) {
-  fail("copied entry.png does not hash-match the source");
-}
-
-const written = statSync(target);
-if (written.size !== data.length) {
-  fail(`copied file is ${written.size} bytes, expected ${data.length}`);
-}
-if ((written.mode & 0o777) !== 0o644) {
-  fail(`copied file has mode ${(written.mode & 0o777).toString(8)}, expected 644`);
-}
-
-process.stdout.write(`wrote ${target}: ${width}x${height} ${format}, ${data.length} bytes, sha256 ${sourceHash}\n`);
+main();
